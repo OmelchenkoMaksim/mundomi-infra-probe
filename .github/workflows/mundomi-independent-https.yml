@@ -1,0 +1,151 @@
+name: Mundomi independent HTTPS acceptance
+on:
+  workflow_dispatch:
+permissions: {}
+jobs:
+  independent-https:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    steps:
+      - name: Public HTTPS probes with mandatory TLS validation
+        shell: bash
+        run: |
+          python3 - <<'MUNDOMI_PYTHON'
+          """Manual independent probe: fail-closed controls, fixed public targets, no credentials."""
+          import datetime
+          import hashlib
+          import ipaddress
+          import json
+          import pathlib
+          import platform
+          import re
+          import shutil
+          import subprocess
+          import tempfile
+
+          FILE_EXPECTATIONS = {
+              '/': (444, '1a81d3848d2e78abc98e955b9c4111a20289d76c7b2d136a6fd9f00bab2b42ba', 'text/html'),
+              '/index.html': (444, '1a81d3848d2e78abc98e955b9c4111a20289d76c7b2d136a6fd9f00bab2b42ba', 'text/html'),
+              '/health.json': (75, 'e703963afaf379c7b12aa54b7731e4ed9debd1294defdec275562b007ad24661', 'application/json'),
+              '/test.js': (833, 'ede5797922e43296b18680bfa41e0ba09b3ea7c93b8d5b89ce14dd6d473b776e', 'text/javascript'),
+              '/deploy-check.json': (157, 'fe40c66b3c7f4b143f0ea24b9cd7b8d3170e81ee98838e500aab635c6311c654', 'application/json'),
+          }
+
+
+          def read_public_url(curl_path, target_url):
+              with tempfile.TemporaryDirectory(prefix='mundomi-foreign-body-') as temp_name:
+                  body_path = pathlib.Path(temp_name) / 'public-response.body'
+                  command_values = [curl_path, '-q', '--noproxy', '*', '--silent', '--show-error', '--ipv4',
+                      '--proto', '=https', '--connect-timeout', '5', '--max-time', '12', '--max-filesize', '65536',
+                      '--header', 'Accept-Encoding: identity', '--output', str(body_path), '--write-out', '%{json}', target_url]
+                  try:
+                      process_value = subprocess.run(command_values, capture_output=True, timeout=16,
+                          env={'PATH': str(pathlib.Path(curl_path).parent), 'LANG': 'C.UTF-8'})
+                  except subprocess.TimeoutExpired:
+                      process_value = subprocess.CompletedProcess(command_values, 124, stdout=b'', stderr=b'')
+                  try:
+                      metadata_value = json.loads(process_value.stdout)
+                  except (ValueError, UnicodeError):
+                      metadata_value = {}
+                  file_bytes = body_path.read_bytes() if body_path.exists() else b''
+                  result_value = {'url': target_url, 'utc': datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                      'curl_exit': process_value.returncode, 'tls_validation_enabled': True,
+                      'hostname_validation_enabled': True, 'retries_configured': 0,
+                      'http_status': metadata_value.get('http_code'), 'ssl_verify_result': metadata_value.get('ssl_verify_result'),
+                      'remote_ip': metadata_value.get('remote_ip'), 'content_type': metadata_value.get('content_type'),
+                      'ca_info': metadata_value.get('cainfo'), 'ca_path': metadata_value.get('capath'),
+                      'certificate_error_excerpt': process_value.stderr.decode('utf-8', errors='replace').splitlines()[0][:240]
+                          if process_value.returncode == 60 and process_value.stderr else None,
+                      'ttfb_seconds': metadata_value.get('time_starttransfer'), 'total_seconds': metadata_value.get('time_total'),
+                      'bytes': len(file_bytes), 'sha256': hashlib.sha256(file_bytes).hexdigest()}
+                  return result_value, file_bytes
+
+
+          def collect_network_provenance(curl_path):
+              provenance_value = {'country': None, 'asns': [], 'network_provider': None,
+                  'source': 'ipify egress; DB-IP country estimate; RIPEstat routing and AS holder',
+                  'geolocation_is_database_estimate': True, 'per_destination_egress_equivalence_proven': False}
+              lookup_row, lookup_bytes = read_public_url(curl_path, 'https://api.ipify.org?format=json')
+              provenance_value['ip_lookup'] = lookup_row
+              if lookup_row['curl_exit'] != 0 or lookup_row['http_status'] != 200:
+                  return provenance_value
+              ip_value = str(ipaddress.ip_address(json.loads(lookup_bytes)['ip']))
+              provenance_value['observer_egress_ip'] = ip_value
+              for lookup_name, lookup_url in [
+                  ('country', 'https://api.db-ip.com/v2/free/' + ip_value),
+                  ('routing', 'https://stat.ripe.net/data/network-info/data.json?resource=' + ip_value)]:
+                  try:
+                      source_row, source_bytes = read_public_url(curl_path, lookup_url)
+                      provenance_value[lookup_name + '_lookup'] = source_row
+                      if source_row['curl_exit'] == 0 and source_row['http_status'] == 200:
+                          source_value = json.loads(source_bytes)
+                          if lookup_name == 'country':
+                              country_value = source_value.get('countryCode', '')
+                              provenance_value['country'] = country_value if isinstance(country_value, str) and re.fullmatch('[A-Z]{2}', country_value) else None
+                          else:
+                              provenance_value['asns'] = source_value['data'].get('asns', [])
+                              provenance_value['network_prefix'] = source_value['data'].get('prefix')
+                  except (ValueError, KeyError, subprocess.TimeoutExpired):
+                      provenance_value[lookup_name + '_lookup_error'] = 'Unavailable; do not infer location/ASN'
+              if provenance_value['asns']:
+                  try:
+                      observer_asn = int(provenance_value['asns'][0])
+                      provider_row, provider_bytes = read_public_url(curl_path,
+                          'https://stat.ripe.net/data/as-overview/data.json?resource=AS' + str(observer_asn))
+                      provenance_value['provider_lookup'] = provider_row
+                      if provider_row['curl_exit'] == 0 and provider_row['http_status'] == 200:
+                          provider_value = json.loads(provider_bytes)['data']
+                          provenance_value['network_provider'] = provider_value.get('holder')
+                          provenance_value['asn_announced'] = provider_value.get('announced')
+                  except (ValueError, KeyError, TypeError, subprocess.TimeoutExpired):
+                      provenance_value['provider_lookup_error'] = 'Unavailable; do not infer provider'
+              return provenance_value
+
+
+          def perform_foreign_probe():
+              curl_path = shutil.which('curl')
+              if not curl_path:
+                  raise RuntimeError('curl must already be installed')
+              report_value = {'started_at_utc': datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                  'platform': platform.platform(), 'observer_independence': 'Must be established from execution platform provenance',
+                  'cloud_writes': 0, 'credential_inputs': 0, 'schedule_created': False}
+              report_value['curl_version'] = subprocess.run([curl_path, '--version'], capture_output=True,
+                  text=True, timeout=5).stdout.splitlines()
+              bundle_path = pathlib.Path('/etc/ssl/certs/ca-certificates.crt')
+              report_value['system_ca_bundle_sha256'] = hashlib.sha256(bundle_path.read_bytes()).hexdigest() if bundle_path.is_file() else None
+              report_value['negative_controls'] = []
+              for control_url in ('https://expired.badssl.com/', 'https://wrong.host.badssl.com/', 'https://self-signed.badssl.com/'):
+                  control_row, _ = read_public_url(curl_path, control_url)
+                  control_row['rejected_with_certificate_error'] = control_row['curl_exit'] == 60
+                  report_value['negative_controls'].append(control_row)
+              positive_row, _ = read_public_url(curl_path, 'https://example.com/')
+              report_value['positive_control'] = positive_row
+              report_value['targets'] = []
+              for object_path, (expected_size, expected_hash, expected_mime) in FILE_EXPECTATIONS.items():
+                  target_row, _ = read_public_url(curl_path, 'https://yc.mundomi.ru' + object_path)
+                  target_row['passed'] = (target_row['curl_exit'] == 0 and target_row['http_status'] == 200
+                      and target_row['ssl_verify_result'] == 0 and target_row['sha256'] == expected_hash
+                      and target_row['bytes'] == expected_size
+                      and (target_row['content_type'] or '').split(';')[0].strip().lower() == expected_mime)
+                  report_value['targets'].append(target_row)
+              try:
+                  report_value['network_provenance'] = collect_network_provenance(curl_path)
+              except (ValueError, KeyError, subprocess.TimeoutExpired):
+                  report_value['network_provenance'] = {'country': None, 'asns': [], 'error': 'Lookup unavailable'}
+              report_value['fail_closed_controls_passed'] = (all(row['rejected_with_certificate_error']
+                  for row in report_value['negative_controls']) and positive_row['curl_exit'] == 0
+                  and positive_row['http_status'] == 200 and positive_row['ssl_verify_result'] == 0)
+              report_value['target_checks_passed'] = all(row['passed'] for row in report_value['targets'])
+              report_value['foreign_location_supported_by_lookup'] = (
+                  report_value['network_provenance']['country'] not in (None, 'RU') and bool(report_value['network_provenance']['asns']))
+              report_value['automatic_production_acceptance'] = False
+              report_value['finished_at_utc'] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+              print('MUNDOMI_PUBLIC_EVIDENCE_BEGIN')
+              print(json.dumps(report_value, indent=2))
+              print('MUNDOMI_PUBLIC_EVIDENCE_END')
+              return 0 if report_value['fail_closed_controls_passed'] and report_value['target_checks_passed'] else 2
+
+
+          if __name__ == '__main__':
+              raise SystemExit(perform_foreign_probe())
+          MUNDOMI_PYTHON
